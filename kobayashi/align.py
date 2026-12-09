@@ -7,54 +7,82 @@ import re
 
 import numpy as np
 
-from . import media, protocol
-from .acquire import save_json
+from . import media
+from .acquire import save_csv, save_json
+from .protocol import RATE
 
-SEARCH_SECONDS = 120
+
+def read_rows(path: Path, fields: set[str]) -> list[dict]:
+    with path.open(newline="", encoding="utf-8-sig") as file:
+        reader = csv.DictReader(file)
+        if not fields.issubset(reader.fieldnames or []):
+            raise ValueError(f"{path.name}: requires {', '.join(sorted(fields))}")
+        return list(reader)
 
 
-def audio_offset(
-    waveform: np.ndarray, rate: int, audio_pts: float, pulse_offsets=protocol.SYNC_OFFSETS,
-) -> float:
-    """Return the PTS of DAQ sample zero using the staggered click train."""
-    bin_size = rate // 1000
-    bins = len(waveform) // bin_size
-    peak = np.abs(waveform[:bins * bin_size]).reshape(bins, bin_size).max(axis=1)
-    offsets = [round(offset * rate / bin_size) for offset in pulse_offsets]
-    count = bins - offsets[-1]
-    if count <= 0:
-        raise ValueError("Recording is too short to contain the sync click train")
-    # Accept modest variation in the microphone impulse response and pulse timing.
-    padded = np.pad(peak, (3, 3))
-    widened = np.maximum.reduce([padded[shift:shift + bins] for shift in range(7)])
-    candidates = np.stack([widened[offset:offset + count] for offset in offsets])
-    floor = max(0.0001, float(np.median(peak)) * 5, float(np.median(np.abs(peak - np.median(peak)))) * 12)
-    hits = np.count_nonzero(candidates > floor, axis=0)
-    score = np.where(hits >= 6, np.median(candidates, axis=0), 0)
-    start = int(np.argmax(score))
-    best = score[start]
-    if best <= floor:
-        raise ValueError("Sync click train not found in the behavior microphone audio")
-    nearby = round(0.030 * rate / bin_size)
-    score[max(0, start - nearby):start + nearby + 1] = 0
-    if score.max() >= 0.85 * best:
-        raise ValueError("Ambiguous sync click train in the behavior microphone audio")
+def load_frame_times(path: Path, frame_count: int) -> np.ndarray:
+    times = np.full(frame_count, np.nan)
+    previous_frame = -1
+    previous_time = -math.inf
+    for row in read_rows(path, {"frame_number", "timestamp_s"}):
+        frame = int(row["frame_number"])
+        stamp = float(row["timestamp_s"])
+        if not previous_frame < frame < frame_count:
+            raise ValueError(f"{path.name}: out-of-range, duplicate or unordered frame {frame}")
+        if not math.isfinite(stamp) or stamp <= previous_time:
+            raise ValueError(f"{path.name}: frame timestamps must be finite and strictly increasing")
+        times[frame] = stamp
+        previous_frame, previous_time = frame, stamp
+    if previous_frame < 0:
+        raise ValueError(f"{path.name}: no frame timestamps")
+    return times
 
-    # The first candidate maximum may be the edge of the widened window.
-    measured = []
-    for offset, expected_s in zip(offsets, pulse_offsets, strict=True):
-        expected = start + offset
-        left = max(0, expected - 4)
-        window = peak[left:expected + 5]
-        strongest = int(np.argmax(window))
-        if window[strongest] > floor:
-            measured.append((left + strongest) * bin_size / rate - expected_s)
-    return audio_pts + float(np.median(measured))
+
+def capture_luminance(
+    root: Path, video: Path, *, window: tuple[float, float] | None = None, frame_limit: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    args = [media.tool(root, "ffmpeg"), "-hide_banner", "-nostats", "-copyts"]
+    if window is not None:
+        start, stop = window
+        container = media.probe(root, video, "-show_entries", "format=start_time")
+        try:
+            video_start = float(container["format"]["start_time"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{video.name}: missing recording start timestamp") from exc
+        if not math.isfinite(video_start):
+            raise ValueError(f"{video.name}: invalid recording start timestamp")
+        start = max(start, video_start)
+        if start >= stop:
+            raise ValueError(f"{video.name}: recording starts after the light synchronization window")
+        args.extend(["-ss", f"{start - video_start:.6f}", "-t", f"{stop - start:.6f}"])
+    args.extend([
+        "-i", str(video), "-map", "0:v:0", "-an", "-vf", "scale=32:32:flags=area,format=gray,showinfo",
+        "-fps_mode", "passthrough",
+    ])
+    if frame_limit is not None:
+        args.extend(["-frames:v", str(frame_limit)])
+    result = media.run([*args, "-f", "null", "-"])
+    records = re.findall(
+        r"\bn:\s*(\d+)\s+pts:.*?pts_time:\s*([-\d.eE+]+).*?mean:\[(\d+)\]",
+        result.stderr.decode("utf-8", errors="replace"),
+    )
+    if frame_limit is not None:
+        records = records[:frame_limit]
+    if not records or any(int(record[0]) != index for index, record in enumerate(records)):
+        raise ValueError(f"{video.name}: cannot read consecutive video frames for light synchronization")
+    times = np.array([float(pts) for _, pts, _ in records])
+    light = np.array([float(mean) for _, _, mean in records])
+    if window is not None:
+        within = (times >= start) & (times < stop)
+        times, light = times[within], light[within]
+    return times, light
 
 
 def flash_sequences(times: np.ndarray, luminance: np.ndarray) -> list[np.ndarray]:
     if len(times) != len(luminance) or len(times) < 6:
-        raise ValueError("Too few valid video frames to locate light flashes")
+        return []
+    if not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
+        raise ValueError("Video timestamps for light synchronization must be increasing and finite")
     diff = np.diff(luminance)
     threshold = max(2.0, float(np.median(np.abs(diff - np.median(diff)))) * 10)
     edges = []
@@ -99,71 +127,60 @@ def flash_offset(
     return offset
 
 
-def load_frame_times(path: Path, frame_count: int) -> np.ndarray:
-    times = np.full(frame_count, np.nan)
-    previous_frame = -1
-    previous_time = -math.inf
-    with path.open(newline="", encoding="utf-8-sig") as file:
-        reader = csv.DictReader(file)
-        fields = reader.fieldnames or []
-        if "frame_number" not in fields or "timestamp_s" not in fields:
-            raise ValueError(f"{path.name}: expected frame_number and timestamp_s")
-        for row in reader:
-            frame = int(row["frame_number"])
-            stamp = float(row["timestamp_s"])
-            if not previous_frame < frame < frame_count:
-                raise ValueError(f"{path.name}: out-of-range, duplicate or unordered frame {frame}")
-            if not math.isfinite(stamp) or stamp <= previous_time:
-                raise ValueError(f"{path.name}: frame timestamps must be finite and strictly increasing")
-            times[frame] = stamp
-            previous_frame, previous_time = frame, stamp
-    if previous_frame < 0:
-        raise ValueError(f"{path.name}: no frame timestamps")
-    return times
+def unique_trials(rows: list[dict], filename: str) -> dict[int, dict]:
+    trials = {int(row["trial"]): row for row in rows}
+    if len(trials) != len(rows) or set(trials) != set(range(1, len(rows) + 1)):
+        raise ValueError(f"{filename}: expected one row per trial numbered from 1")
+    return trials
 
 
-def capture_luminance(root: Path, video: Path) -> tuple[np.ndarray, np.ndarray]:
-    result = media.run([
-        media.tool(root, "ffmpeg"), "-hide_banner", "-nostats", "-copyts", "-i", str(video),
-        "-map", "0:v:0", "-an", "-vf", "scale=32:32:flags=area,format=gray,showinfo",
-        "-frames:v", "7200", "-t", str(SEARCH_SECONDS), "-fps_mode", "passthrough", "-f", "null", "-",
-    ])
-    records = re.findall(
-        r"\bn:\s*(\d+)\s+pts:.*?pts_time:\s*([-\d.eE+]+).*?mean:\[(\d+)\]",
-        result.stderr.decode("utf-8", errors="replace"),
-    )
-    if not records:
-        raise ValueError(f"Could not decode video timestamps and luminance from {video.name}")
-    indices = [int(frame) for frame, _, _ in records]
-    if indices != list(range(len(indices))):
-        raise ValueError(f"{video.name}: discontinuous sync-frame indices")
-    return np.array([float(pts) for _, pts, _ in records]), np.array([float(light) for _, _, light in records])
-
-
-def behavior_audio_offset(root: Path, video: Path, clock_rate: float) -> float:
-    streams = media.probe(root, video, "-select_streams", "a:0", "-show_entries", "stream=start_time")["streams"]
-    if len(streams) != 1 or "start_time" not in streams[0]:
-        raise ValueError("Behavior video does not contain a timestamped microphone stream")
-    rate = 48000
-    result = media.run([
-        media.tool(root, "ffmpeg"), "-v", "error", "-i", str(video), "-map", "0:a:0", "-vn",
-        "-t", str(SEARCH_SECONDS), "-ar", str(rate), "-ac", "1", "-f", "f32le", "-",
-    ])
-    offsets = [round(seconds * protocol.RATE) / clock_rate for seconds in protocol.SYNC_OFFSETS]
-    return audio_offset(np.frombuffer(result.stdout, dtype="<f4"), rate, float(streams[0]["start_time"]), offsets)
+def read_trial_times(directory: Path, video_epoch_ns: int) -> list[dict]:
+    schedule = unique_trials(read_rows(directory / "schedule.csv", {
+        "trial", "set", "meter", "accent_loop", "accent_beat", "accent_time_s", "duration_s",
+    }), "schedule.csv")
+    events = unique_trials(read_rows(directory / "events.csv", {
+        "trial", "status", "host_start_unix_ns", "actual_sample_rate", "samples_generated",
+    }), "events.csv")
+    if not schedule or events.keys() != schedule.keys():
+        raise ValueError("events.csv trial numbers differ from schedule.csv")
+    trials = []
+    for trial, plan in schedule.items():
+        event = events[trial]
+        status = event["status"]
+        if status not in {"completed", "pending", "started", "error"}:
+            raise ValueError(f"Unknown status for trial {trial}: {status}")
+        if status == "pending":
+            continue
+        try:
+            generated = int(event["samples_generated"])
+            duration = round(float(plan["duration_s"]) * RATE)
+            target = round(float(plan["accent_time_s"]) * RATE)
+            if not 0 <= generated <= duration or not 0 <= target < duration:
+                raise ValueError("Invalid generated sample count or target")
+            if status == "completed" and generated != duration:
+                raise ValueError("A completed trial requires the full sample count")
+            if generated == 0:
+                continue
+            rate = float(event["actual_sample_rate"])
+            start_s = (int(event["host_start_unix_ns"]) - video_epoch_ns) / 1e9
+            if not math.isfinite(rate) or rate <= 0 or start_s < 0:
+                raise ValueError("Invalid DAQ start time or rate")
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"Invalid DAQ timing for trial {trial}: {exc}") from exc
+        trials.append({
+            **plan, "trial_status": "completed" if status == "completed" else "incomplete",
+            "start_s": start_s, "stop_s": start_s + generated / rate,
+            "target_s": start_s + target / rate if target < generated else None,
+        })
+    return trials
 
 
 def write_target_samples(
-    output: Path, diameter: Path, pupil_times: np.ndarray, daq_at_pupil_zero: float, targets: list[dict],
-    clock_rate: float = protocol.RATE,
+    output: Path, diameter: Path | None, pupil_times: np.ndarray, trials: list[dict], offset_s: float,
 ) -> int:
     measurements = {}
-    with diameter.open(newline="", encoding="utf-8-sig") as file:
-        reader = csv.DictReader(file)
-        fields = {"source_frame", "pupil_diameter", "pupil_diameter_valid"}
-        if not fields.issubset(reader.fieldnames or []):
-            raise ValueError(f"{diameter.name}: requires {', '.join(sorted(fields))}")
-        for row in reader:
+    if diameter is not None:
+        for row in read_rows(diameter, {"source_frame", "pupil_diameter", "pupil_diameter_valid"}):
             frame = int(row["source_frame"])
             if not 0 <= frame < len(pupil_times) or frame in measurements:
                 raise ValueError(f"{diameter.name}: unexpected or duplicate source_frame {frame}")
@@ -172,86 +189,81 @@ def write_target_samples(
             measurements[frame] = value if valid and value and math.isfinite(float(value)) else ""
 
     timed_frames = np.flatnonzero(np.isfinite(pupil_times))
-    daq_times = pupil_times[timed_frames] + daq_at_pupil_zero
-    columns = [
-        "trial", "trial_status", "meter", "accent", "congruent", "source_frame", "pupil_time_s",
-        "time_from_target_s", "pupil_diameter", "pupil_diameter_valid",
-    ]
-    mapped = 0
-    temporary = output.with_suffix(".csv.tmp")
-    with temporary.open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=columns)
-        writer.writeheader()
-        for target in targets:
-            target_time = int(target["sample"]) / clock_rate
-            target_offset = (19.5 if target["accent"] == "beat4" else 20.0) * protocol.RATE / clock_rate
-            start = target_time - target_offset
-            left = int(np.searchsorted(daq_times, start))
-            stop = int(np.searchsorted(daq_times, int(target["stop_sample"]) / clock_rate))
-            for index in range(left, stop):
-                frame = timed_frames[index]
+    times = pupil_times[timed_frames] + offset_s
+    trial_fields = ["trial", "trial_status", "set", "meter", "accent_loop", "accent_beat"]
+    fields = trial_fields + ["source_frame", "pupil_time_s", "behavior_time_s", "time_from_target_s"]
+    if diameter is not None:
+        fields += ["pupil_diameter", "pupil_diameter_valid"]
+    rows = []
+    overlaps = False
+    for trial in trials:
+        left, right = times.searchsorted([trial["start_s"], trial["stop_s"]])
+        overlaps |= right > left
+        if trial["target_s"] is None:
+            continue
+        for index in range(left, right):
+            frame = int(timed_frames[index])
+            row = {field: trial[field] for field in trial_fields} | {
+                "source_frame": frame, "pupil_time_s": pupil_times[frame], "behavior_time_s": times[index],
+                "time_from_target_s": times[index] - trial["target_s"],
+            }
+            if diameter is not None:
                 value = measurements.get(frame, "")
-                writer.writerow({
-                    **{field: target[field] for field in ("trial", "trial_status", "meter", "accent", "congruent")},
-                    "source_frame": frame, "pupil_time_s": pupil_times[frame],
-                    "time_from_target_s": daq_times[index] - target_time,
-                    "pupil_diameter": value, "pupil_diameter_valid": bool(value),
-                })
-                mapped += 1
-    if not mapped:
-        temporary.unlink()
-        raise ValueError("The pupil recording does not overlap any confirmed target trial")
-    temporary.replace(output)
-    return mapped
+                row.update(pupil_diameter=value, pupil_diameter_valid=bool(value))
+            rows.append(row)
+    if trials and not overlaps:
+        raise ValueError("The aligned pupil recording does not overlap any logged DAQ trial")
+    save_csv(output, fields, rows)
+    return len(rows)
 
 
 def align_session(root: Path, directory: Path, diameter: Path | None = None) -> None:
     metadata = json.loads((directory / "session.json").read_text(encoding="utf-8"))
-    video = directory / "behavior.mkv"
+    if metadata["status"] not in {"completed", "stopped", "failed"}:
+        raise ValueError("The session must be finalized before light synchronization")
+    video_epoch_ns = metadata.get("behavior_video_epoch_ns")
+    habituation_ns = metadata.get("habituation_start_unix_ns")
+    if type(habituation_ns) is not int or habituation_ns <= 0:
+        raise ValueError("The session has no recorded habituation start")
+    if type(video_epoch_ns) is not int or video_epoch_ns <= 0:
+        raise ValueError("The session has no recorded behavior video clock origin")
+    start_s = (habituation_ns - video_epoch_ns) / 1e9
+    settings = metadata["settings"]
+    search_s = float(settings["light_sync_window_s"])
+    habituation_s = float(settings["habituation_s"])
+    if not 0 < search_s < math.inf or not 0 < habituation_s < math.inf or start_s < 0:
+        raise ValueError("Invalid habituation timing for light synchronization")
+    window = (start_s, start_s + min(search_s, habituation_s))
     pupil_dir = directory / "pupil"
     pupil_video = pupil_dir / "pupil.avi"
-    with (directory / "events.csv").open(newline="", encoding="utf-8") as file:
-        events = list(csv.DictReader(file))
-    if metadata["status"] == "running" or not any(row["event"] == "sync_end" for row in events):
-        raise ValueError("Session must be finalized and have a confirmed DAQ sync train")
-    clock_rate = float(metadata["actual_sample_rate"])
-    if not math.isfinite(clock_rate) or clock_rate <= 0:
-        raise ValueError("Session does not contain a valid DAQ clock rate")
     frames = media.probe(
         root, pupil_video, "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames",
     )["streams"]
     if len(frames) != 1 or not frames[0].get("nb_read_frames", "").isdigit():
         raise ValueError("Pupil video does not contain a readable video stream")
     pupil_times = load_frame_times(pupil_dir / "frame_times.csv", int(frames[0]["nb_read_frames"]))
-    behavior_times, behavior_light = capture_luminance(root, video)
-    _, pupil_light = capture_luminance(root, pupil_video)
-    if len(pupil_light) > len(pupil_times):
-        raise ValueError("Decoded sync frames outnumber pupil timestamps")
-    behavior_zero = behavior_audio_offset(root, video, clock_rate)
-    sync_times = pupil_times[:len(pupil_light)]
-    timed_sync = np.isfinite(sync_times)
-    pupil_to_behavior = flash_offset(behavior_times, behavior_light, sync_times[timed_sync], pupil_light[timed_sync])
-    daq_at_pupil_zero = pupil_to_behavior - behavior_zero
-    completed = {event["trial"]: int(event["sample"]) for event in events if event["event"] == "trial_end"}
-    targets = [
-        event | {
-            "stop_sample": completed.get(event["trial"], metadata["output_samples_confirmed"]),
-            "trial_status": "completed" if event["trial"] in completed else "incomplete",
-        }
-        for event in events if event["beat_type"] == "test_target_accent"
-    ]
+    time_indices = np.flatnonzero(np.isfinite(pupil_times))
+    first_time = pupil_times[time_indices[0]]
+    sync_indices = time_indices[pupil_times[time_indices] < first_time + search_s]
+    behavior_times, behavior_light = capture_luminance(root, directory / metadata["behavior_video"], window=window)
+    _, pupil_light = capture_luminance(root, pupil_video, frame_limit=int(sync_indices[-1]) + 1)
+    if sync_indices[-1] >= len(pupil_light):
+        raise ValueError("Pupil frame times extend beyond the decoded light synchronization frames")
+    offset_s = flash_offset(behavior_times, behavior_light, pupil_times[sync_indices], pupil_light[sync_indices])
+    trials = read_trial_times(directory, video_epoch_ns)
     if diameter is None and (pupil_dir / "pupil_diameter.csv").is_file():
         diameter = pupil_dir / "pupil_diameter.csv"
+    target_rows = write_target_samples(directory / "target_samples.csv", diameter, pupil_times, trials, offset_s)
     result = {
-        "session_id": metadata["session_id"], "actual_sample_rate": clock_rate,
-        "daq_zero_on_behavior_s": behavior_zero, "pupil_to_behavior_offset_s": pupil_to_behavior,
-        "daq_s_at_pupil_time_zero": daq_at_pupil_zero, "pupil_frame_count": len(pupil_times),
+        "session_id": metadata["session_id"], "camera_sync_source": "shared_light_flashes",
+        "trial_timing_source": "estimated_from_daq_host_start_and_sample_rate",
+        "behavior_sync_window_s": list(window), "pupil_to_behavior_offset_s": offset_s,
+        "pupil_frame_count": len(pupil_times),
         "pupil_missing_frame_times": int(np.count_nonzero(~np.isfinite(pupil_times))),
-        "confirmed_target_count": len(targets),
+        "target_trial_count": sum(trial["target_s"] is not None for trial in trials),
+        "completed_trial_count": sum(trial["trial_status"] == "completed" for trial in trials),
+        "target_sample_rows": target_rows,
     }
-    if diameter is not None:
-        result["target_sample_rows"] = write_target_samples(
-            directory / "target_samples.csv", diameter, pupil_times, daq_at_pupil_zero, targets, clock_rate,
-        )
-    save_json(directory / "alignment.json", result)
-    print(f"Alignment: {directory / 'alignment.json'}")
+    output = directory / "alignment.json"
+    save_json(output, result)
+    print(f"Alignment: {output}")

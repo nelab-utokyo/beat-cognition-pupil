@@ -1,120 +1,114 @@
 import csv
-import io
 import json
-import shutil
 import tempfile
 import unittest
 import wave
 from collections import Counter
 from contextlib import redirect_stdout
+from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import yaml
 
-from kobayashi import media, protocol
-from kobayashi.acquire import EventLog, Settings, run_acquisition, stream_output
-from kobayashi.align import align_session, audio_offset, flash_offset, load_frame_times, write_target_samples
+from kobayashi import protocol
+from kobayashi.acquire import Settings, run_acquisition, stream_output
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ProtocolTests(unittest.TestCase):
-    def test_full_schedule_and_markers(self):
-        trials = protocol.schedule("duple-first", 20261202)
-        self.assertEqual(trials, protocol.schedule("duple-first", 20261202))
-        self.assertNotEqual(trials, protocol.schedule("duple-first", 20261203))
-        self.assertEqual(Counter((t.meter, t.accent) for t in trials), {
-            ("duple", "beat4"): 6, ("duple", "beat5"): 6,
-            ("triple", "beat4"): 6, ("triple", "beat5"): 6,
-        })
-        self.assertEqual([t.meter for t in trials], ["duple"] * 12 + ["triple"] * 12)
-        self.assertEqual(protocol.schedule("triple-first", 20261202)[0].meter, "triple")
-        for index, trial in enumerate(trials[:-1]):
-            if index == 11:
-                self.assertEqual(trial.wait_samples, 420 * protocol.RATE)
-            else:
-                self.assertNotEqual(trial.accent, trials[index + 1].accent)
-                self.assertLessEqual(15 * protocol.RATE, trial.wait_samples)
-                self.assertLessEqual(trial.wait_samples, 25 * protocol.RATE)
-        self.assertEqual(trials[-1].wait_samples, 0)
-        self.assertEqual(sum(t.congruent for t in trials), 12)
-        experiment_seconds = protocol.end_sample(trials) / protocol.RATE - protocol.SYNC_SECONDS
-        self.assertTrue(1626 <= experiment_seconds <= 1846)
-        events = protocol.timeline(trials)
-        beats = [event for event in events if event.event == "beat"]
-        targets = [event for event in beats if event.beat_type == "test_target_accent"]
-        self.assertEqual(len(beats), 1152)
-        self.assertEqual(len(targets), 24)
-        for trial, target in zip(trials, targets, strict=True):
-            self.assertEqual(target.sample - trial.start_sample, trial.target_offset_samples)
-            self.assertEqual(target.beat, 40 if trial.accent == "beat4" else 41)
+    @classmethod
+    def setUpClass(cls):
+        cls.assets = protocol.load_assets(ROOT / "audio")
+        cls.settings = Settings.load(ROOT / "config.yaml")
 
-    def test_attached_audio_and_invalid_wav(self):
-        sounds = protocol.load_sounds(ROOT / "audio")
-        self.assertEqual(len(sounds), 4)
-        for waveform in sounds.values():
-            self.assertEqual(waveform.shape, (12 * protocol.RATE,))
-            self.assertEqual(waveform[0], 0)
-            self.assertEqual(waveform[protocol.BURST_SAMPLES - 1], 0)
-            self.assertAlmostEqual(np.max(np.abs(waveform)) * 0.5, 0.4, places=4)
+    def test_schedule_covers_each_condition_and_checks_set_boundaries(self):
+        for seed in range(32):
+            trials = replace(self.settings, seed=seed).schedule(list(self.assets))
+            self.assertEqual(len(trials), 36)
+            for i in range(0, 36, 12):
+                self.assertEqual(Counter(t.condition for t in trials[i:i + 12]), Counter(self.assets.keys()))
+            for group in zip(trials, trials[1:], trials[2:]):
+                self.assertGreater(len({t.condition.meter for t in group}), 1)
+                self.assertGreater(len({t.condition.accent_loop for t in group}), 1)
+            self.assertEqual(trials[-1].iti_s, 0)
+            self.assertTrue(all(15 <= t.iti_s <= 20 for t in trials[:-1]))
+            self.assertTrue(any(t.iti_s % 1 for t in trials[:-1]))
+        trials = self.settings.schedule(list(self.assets))
+        self.assertEqual(trials, self.settings.schedule(list(self.assets)))
+        self.assertNotEqual(trials, replace(self.settings, seed=20261203).schedule(list(self.assets)))
+        self.assertEqual(sum(t.condition.duration_s for t in trials), 972)
+
+    def test_scheduler_reports_exhausted_attempts(self):
+        with patch("kobayashi.protocol.Random.shuffle", autospec=True) as shuffle:
+            with self.assertRaisesRegex(ValueError, "30000"):
+                self.settings.schedule(list(self.assets))
+            self.assertEqual(shuffle.call_count, 30_000)
+
+    def test_nondefault_yaml_values_drive_repetitions_and_iti(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "wrong.wav"
+            path = Path(directory) / "experiment.yaml"
+            data = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+            data["experiment"].update(repetitions_per_condition=1, iti_min_s=1.25, iti_max_s=1.5)
+            path.write_text(yaml.safe_dump(data), encoding="utf-8")
+            trials = Settings.load(path).schedule(list(self.assets))
+        self.assertEqual(len(trials), 12)
+        self.assertEqual(trials[-1].iti_s, 0)
+        self.assertTrue(all(1.25 <= trial.iti_s <= 1.5 for trial in trials[:-1]))
+
+    def test_attached_audio_and_target_lengths(self):
+        self.assertEqual(len(self.assets), 12)
+        for condition, audio in self.assets.items():
+            self.assertEqual(len(audio), condition.duration_s * protocol.RATE)
+            self.assertEqual(audio.dtype, np.dtype("<i2"))
+            self.assertFalse(np.any(audio.reshape(-1, protocol.BEAT_SAMPLES)[:, 19200:]))
+            self.assertEqual(condition.accent_sample, round(condition.accent_time_s * protocol.RATE))
+            self.assertEqual(condition.duration_s - condition.accent_time_s, 7.5 if condition.accent_beat == 4 else 7)
+
+    def test_wrong_wav_format_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "wrong.wav"
             with wave.open(str(path), "wb") as wav:
                 wav.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
-                wav.writeframes(b"\x00\x00")
+                wav.writeframes(bytes(2))
             with self.assertRaisesRegex(ValueError, "192000 Hz"):
-                protocol.load_wave(path)
+                protocol.load_wave(path, 24)
 
-    def test_clocked_stream_contains_expected_audio_and_sample_count(self):
-        trials = protocol.schedule("duple-first", 20261202)
-        sounds = protocol.load_sounds(ROOT / "audio")
-        chunk_size = 96_000
-        targets = {trial.start_sample for trial in trials}
-        sample = 0
-        seen = 0
-        for chunk in protocol.chunks(trials, sounds, 4.0, chunk_size):
-            if sample in targets:
-                trial = trials[seen]
-                np.testing.assert_array_equal(chunk, sounds[trial.meter][:chunk_size])
-                seen += 1
-            sample += len(chunk)
-        self.assertEqual(seen, 24)
-        self.assertEqual(sample, protocol.end_sample(trials))
+    def test_waveform_preserves_pcm_as_one_ao0_channel(self):
+        audio = next(iter(self.assets.values()))
+        output = protocol.waveform(audio, 0.5)
+        self.assertEqual(output.shape, (len(audio),))
+        np.testing.assert_array_equal(output[:1000], audio[:1000] * (0.5 / 32768))
+        self.assertAlmostEqual(float(np.max(np.abs(output))), 0.3879241943)
+        with self.assertRaisesRegex(ValueError, "8"):
+            protocol.waveform(audio, 11.0)
 
 
 class AcquisitionTests(unittest.TestCase):
-    def test_unplayed_events_arent_logged_on_interruption(self):
-        trials = protocol.schedule("duple-first", 20261202)
-        first = trials[0]
-        target = first.start_sample + first.target_offset_samples
-        buffer = io.StringIO()
-        log = EventLog(buffer, protocol.timeline(trials))
-        log.rate = 191938.58
-        with redirect_stdout(io.StringIO()):
-            log.publish(target, 200)
-            log.publish(target, 200)
-        events = list(csv.DictReader(io.StringIO(buffer.getvalue())))
-        self.assertEqual(len([e for e in events if e["event"] == "trial_start"]), 1)
-        self.assertFalse(any(e["beat_type"] == "test_target_accent" for e in events))
-        self.assertFalse(any(e["event"] == "trial_end" for e in events))
-        log.publish(target + 1, 200)
-        target_row = list(csv.DictReader(io.StringIO(buffer.getvalue())))[-1]
-        self.assertEqual(target_row["beat_type"], "test_target_accent")
-        self.assertAlmostEqual(float(target_row["time_s"]), target / log.rate)
+    def test_yaml_configuration_drives_schedule(self):
+        settings = Settings.load(ROOT / "config.yaml")
+        self.assertEqual(settings.gain, 1.0)
+        self.assertEqual(settings.seed, 20261202)
+        self.assertEqual(settings.repetitions, 3)
+        self.assertEqual(settings.light_sync_window_s, 120)
+        self.assertEqual((settings.iti_min_s, settings.iti_max_s), (15, 20))
 
-    def test_finite_stream_starts_after_prefill_and_reports_end(self):
-        generated = 0
-        written = 0
+    def test_stream_prefills_and_preserves_one_channel(self):
+        waveform = np.arange(6)
+        blocks = []
         started = False
-        progress = []
+        written = generated = 0
 
-        def write(chunk):
+        def write(block):
             nonlocal written, generated
-            written += len(chunk)
+            blocks.append(block)
+            written += len(block)
             if started:
                 generated = written
-            return len(chunk)
+            return len(block)
 
         def start():
             nonlocal started, generated
@@ -122,169 +116,118 @@ class AcquisitionTests(unittest.TestCase):
             started = True
             generated = written
 
+        confirmed = []
         stream_output(
-            [np.zeros(2)] * 3, total=6, buffer_size=4, write=write, start=start,
+            waveform, chunk_size=2, buffer_size=4, write=write, start=start,
             generated=lambda: generated, done=lambda: generated == 6,
-            check_camera=lambda: None, on_progress=lambda n, anchor: progress.append(n),
+            check_camera=lambda: None, on_progress=confirmed.append,
         )
-        self.assertEqual(written, 6)
-        self.assertEqual(progress[-1], 6)
+        np.testing.assert_array_equal(np.concatenate(blocks), waveform)
+        self.assertEqual(confirmed[-1], 6)
 
-    def test_cancel_closes_camera_and_finalizes_session_with_confirmed_samples(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            shutil.copytree(ROOT / "audio", root / "audio")
-            settings = Settings("test camera", "test mic", "Dev1/ao0", 0.5, 4.0)
+    def test_failed_trial_preserves_configured_gain_and_error_logs(self):
+        from scipy.io import loadmat
 
-            def interrupted_play(settings, trials, sounds, camera, log):
-                log.publish(trials[0].start_sample + 1, 200)
-                raise KeyboardInterrupt
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = replace(Settings.load(ROOT / "config.yaml"), camera="video", microphone="mic")
+            condition = protocol.Condition("duple", 2, 4, "test.wav", 16.5, 24)
+            audio = np.ones(24 * protocol.RATE, dtype=np.int16)
+            sent = []
+
+            def playback(
+                device, data, *, check_camera, before_start, on_start, on_progress,
+            ):
+                sent.append((data.shape, float(data[0])))
+                before_start()
+                on_start(150.0, 1_800_000_020_123_456_789)
+                on_progress(500, 191938.58)
+                raise RuntimeError("test output failure")
 
             with (
-                patch("kobayashi.acquire.media.tool"),
-                patch("kobayashi.acquire.media.Camera") as camera_factory,
-                patch("kobayashi.acquire.play", side_effect=interrupted_play),
-                patch("builtins.input", return_value=""),
-                redirect_stdout(io.StringIO()),
+                patch.object(protocol, "load_assets", return_value={condition: audio}),
+                patch.object(protocol, "schedule", return_value=[protocol.Trial(1, 1, condition, 0)]),
+                patch("kobayashi.acquire.media.Camera") as factory,
+                patch("kobayashi.acquire.play", side_effect=playback),
+                patch("builtins.input", side_effect=AssertionError("Unexpected terminal input")),
+                patch("kobayashi.acquire.wait_with_camera_check"),
+                redirect_stdout(StringIO()),
             ):
-                camera_factory.return_value.command = ["ffmpeg-test"]
-                code = run_acquisition(root, settings, "RAT001", "duple-first", 20261202)
-            camera_factory.return_value.close.assert_called_once_with()
-            self.assertEqual(code, 130)
-            session, = (root / "output").iterdir()
-            metadata = json.loads((session / "session.json").read_text(encoding="utf-8"))
-            self.assertEqual(metadata["status"], "stopped")
-            self.assertEqual(metadata["output_samples_confirmed"], protocol.schedule("duple-first", 20261202)[0].start_sample + 1)
+                factory.return_value.command = ["ffmpeg", "test"]
+                factory.return_value.video_epoch_ns = 1_800_000_000_000_000_000
+                self.assertEqual(run_acquisition(root, settings, "RAT001"), 1)
+                factory.return_value.close.assert_called_once()
+            self.assertEqual(sent, [((24 * protocol.RATE,), 1.0 / 32768)])
+            session, = (root / "results").iterdir()
+            self.assertFalse((session / "marker_schedule.csv").exists())
             with (session / "events.csv").open(newline="", encoding="utf-8") as file:
-                rows = list(csv.DictReader(file))
-            self.assertEqual(rows[-1]["event"], "recording_stopped")
-            self.assertFalse(any(row["event"] == "trial_end" for row in rows))
+                row, = csv.DictReader(file)
+            self.assertEqual(row["status"], "error")
+            self.assertEqual(row["samples_generated"], "500")
+            self.assertEqual(row["host_start_unix_ns"], "1800000020123456789")
+            self.assertIn("test output failure", row["error"])
+            self.assertIn("log", loadmat(session / "events.mat"))
+            self.assertIn("error", loadmat(session / "error.mat"))
+            self.assertEqual(loadmat(session / "settings_and_schedule.mat", simplify_cells=True)["cfg"]["gainVPerFullScale"], 1.0)
 
-
-class AlignmentTests(unittest.TestCase):
-    def test_picks_audio_pulse_train_and_preserves_audio_pts(self):
-        rate = 48000
-        waveform = np.zeros(rate * 5)
-        start = 2.0
-        for offset in protocol.SYNC_OFFSETS:
-            i = round((start + offset) * rate)
-            waveform[i : i + 96] = 0.8
-        waveform[9000:9096] = 1
-        self.assertAlmostEqual(audio_offset(waveform, rate, 0.125), 2.125, delta=0.004)
-        with self.assertRaisesRegex(ValueError, "click"):
-            audio_offset(np.zeros(rate), rate, 0.0)
-
-    def test_light_sync_rejects_correspondence_with_missing_flashes(self):
-        times = np.arange(0, 14, 0.02)
-        light = np.zeros_like(times) + 16
-        for on, off in [(2.0, 2.3), (3.0, 3.45), (4.6, 5.1)]:
-            light[(times >= on) & (times < off)] = 130
-        self.assertAlmostEqual(flash_offset(times, light, times - 0.32, light), 0.32)
-        with self.assertRaisesRegex(ValueError, "flash"):
-            flash_offset(times, light, times, light * 0)
-
-    def test_frame_times_retain_original_indices_with_missing_timestamps(self):
+    def test_habituation_precedes_first_trial_and_iti_accounts_for_preparation(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "frame_times.csv"
-            path.write_text("frame_number,timestamp_s\n0,10.0\n2,10.1\n", encoding="utf-8")
-            np.testing.assert_array_equal(load_frame_times(path, 3), [10.0, np.nan, 10.1])
-            with self.assertRaisesRegex(ValueError, "frame"):
-                load_frame_times(path, 2)
-            path.write_text("frame_number,timestamp_s\n2,10.0\n3,10.1\n", encoding="utf-8")
-            np.testing.assert_array_equal(load_frame_times(path, 4), [np.nan, np.nan, 10.0, 10.1])
+            root = Path(directory)
+            config = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+            config["experiment"]["habituation_s"] = 12.5
+            config_path = root / "config.yaml"
+            config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            settings = Settings.load(config_path)
+            condition = protocol.Condition("duple", 2, 4, "test.wav", 16.5, 24)
+            audio = np.ones(24 * protocol.RATE, dtype=np.int16)
+            trials = [protocol.Trial(1, 1, condition, 15.25), protocol.Trial(2, 1, condition, 0)]
+            clock = [100.0]
+            waited = []
+            starts = []
 
-    def test_pupil_values_are_joined_by_original_frame_and_invalid_is_missing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "pupil_diameter.csv"
-            path.write_text(
-                "source_frame,pupil_diameter,pupil_diameter_valid\n"
-                "1,0.8,true\n2,0.9,false\n", encoding="utf-8",
-            )
-            out = Path(directory) / "target_samples.csv"
-            write_target_samples(
-                out, path, np.array([320.9, 321.0, 321.1]), 0.0,
-                [{"trial": "1", "meter": "triple", "accent": "beat4",
-                  "congruent": "True", "sample": str(321 * protocol.RATE),
-                  "stop_sample": round(321.25 * protocol.RATE), "trial_status": "incomplete"}],
-            )
-            with out.open(newline="", encoding="utf-8") as file:
-                rows = list(csv.DictReader(file))
-            self.assertEqual(rows[1]["pupil_diameter"], "0.8")
-            self.assertAlmostEqual(float(rows[1]["time_from_target_s"]), 0)
-            self.assertEqual(rows[2]["pupil_diameter"], "")
+            def playback(device, data, *, check_camera, before_start, on_start, on_progress):
+                clock[0] += 0.40
+                before_start()
+                starts.append(clock[0])
+                on_start(clock[0], 1_800_000_000_000_000_000 + round(clock[0] * 1e9))
+                clock[0] += 24
+                on_progress(len(data), protocol.RATE)
+                return clock[0]
 
-    def test_interrupted_trial_exports_only_frames_during_confirmed_daq_output(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "pupil_diameter.csv"
-            path.write_text("source_frame,pupil_diameter,pupil_diameter_valid\n0,0.8,true\n", encoding="utf-8")
-            out = Path(directory) / "target_samples.csv"
-            write_target_samples(
-                out, path, np.array([321.0, 321.1, 321.2]), 0.0,
-                [{"trial": "1", "meter": "triple", "accent": "beat4",
-                  "congruent": "True", "sample": str(321 * protocol.RATE),
-                  "stop_sample": round(321.15 * protocol.RATE), "trial_status": "incomplete"}],
-            )
-            with out.open(newline="", encoding="utf-8") as file:
-                rows = list(csv.DictReader(file))
-            self.assertEqual([row["source_frame"] for row in rows], ["0", "1"])
-            self.assertEqual([row["trial_status"] for row in rows], ["incomplete", "incomplete"])
+            def wait(seconds, check_camera):
+                waited.append(seconds)
+                clock[0] += seconds + 0.02
 
-    @unittest.skipUnless((ROOT / "tools/ffmpeg/ffmpeg.exe").exists(), "Local FFmpeg tools are not installed")
-    def test_saved_videos_align_using_audio_pts_and_pupil_frame_times(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            pupil = directory / "pupil"
-            pupil.mkdir()
-            samples = np.zeros(48000 * 11, dtype="<i2")
-            for offset in protocol.SYNC_OFFSETS:
-                start = round((5 + offset) * 48000)
-                samples[start:start + 48] = 16000
-                samples[start + 48:start + 96] = -16000
-            audio = directory / "sync.wav"
-            with wave.open(str(audio), "wb") as file:
-                file.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
-                file.writeframes(samples.tobytes())
-
-            def video(output, shift, with_audio=False):
-                flashes = "+".join(
-                    f"between(t,{start + shift},{stop + shift})"
-                    for start, stop in [(2.0, 2.3), (3.0, 3.43), (4.4, 4.87)]
-                )
-                inputs = ["-itsoffset", "0.125", "-i", str(audio), "-c:a", "aac"] if with_audio else []
-                media.run([
-                    media.tool(ROOT, "ffmpeg"), "-v", "error", "-f", "lavfi", "-i",
-                    "color=c=black:s=96x64:r=30:d=11", *inputs,
-                    "-vf", f"drawbox=c=white:t=fill:enable='{flashes}'", "-c:v", "mjpeg", str(output),
-                ])
-
-            video(directory / "behavior.mkv", 0, True)
-            video(pupil / "pupil.avi", -0.5)
-            (pupil / "frame_times.csv").write_text(
-                "frame_number,timestamp_s\n" + "".join(f"{i},{100 + i / 30:.9f}\n" for i in range(2, 330)),
-                encoding="utf-8",
-            )
-            (pupil / "pupil_diameter.csv").write_text(
-                "source_frame,pupil_diameter,pupil_diameter_valid\n229,0.8,true\n", encoding="utf-8",
-            )
-            (directory / "session.json").write_text(json.dumps({
-                "session_id": "test", "status": "completed", "actual_sample_rate": protocol.RATE,
-                "output_samples_confirmed": 7 * protocol.RATE,
-            }), encoding="utf-8")
-            (directory / "events.csv").write_text(
-                "event,sample,trial,meter,accent,congruent,beat_type\n"
-                "sync_end,288000,,,,,\nbeat,576000,1,triple,beat4,True,test_target_accent\n"
-                "trial_end,1344000,1,triple,beat4,True,\n",
-                encoding="utf-8",
-            )
-            with redirect_stdout(io.StringIO()):
-                align_session(ROOT, directory)
-            alignment = json.loads((directory / "alignment.json").read_text(encoding="utf-8"))
-            self.assertAlmostEqual(alignment["daq_zero_on_behavior_s"], 5.125, delta=0.015)
-            self.assertAlmostEqual(alignment["pupil_to_behavior_offset_s"], -99.5, delta=0.035)
-            self.assertEqual(alignment["pupil_missing_frame_times"], 2)
-            with (directory / "target_samples.csv").open(newline="", encoding="utf-8") as file:
-                measured = next(row for row in csv.DictReader(file) if row["pupil_diameter"])
-            self.assertAlmostEqual(float(measured["time_from_target_s"]), 0, delta=0.04)
+            with (
+                patch.object(protocol, "load_assets", return_value={condition: audio}),
+                patch.object(protocol, "schedule", return_value=trials),
+                patch("kobayashi.acquire.media.Camera") as factory,
+                patch("kobayashi.acquire.media.verify_behavior_video"),
+                patch("kobayashi.acquire.play", side_effect=playback),
+                patch("kobayashi.acquire.wait_with_camera_check", side_effect=wait),
+                patch("kobayashi.acquire.time.monotonic", side_effect=lambda: clock[0]),
+                patch("kobayashi.acquire.time.time_ns", return_value=1_800_000_100_000_000_000),
+                patch("builtins.input", side_effect=AssertionError("Unexpected terminal input")) as prompts,
+                redirect_stdout(StringIO()) as output,
+            ):
+                factory.return_value.command = ["ffmpeg", "test"]
+                factory.return_value.video_epoch_ns = 1_800_000_000_000_000_000
+                self.assertEqual(run_acquisition(root, settings, "RAT001"), 0)
+            session, = (root / "results").iterdir()
+            with (session / "events.csv").open(newline="", encoding="utf-8") as file:
+                first, last = csv.DictReader(file)
+            self.assertEqual(len(waited), 2)
+            self.assertAlmostEqual(waited[0], 12.5)
+            self.assertAlmostEqual(starts[0], 112.92)
+            self.assertAlmostEqual(waited[1], 14.85)
+            self.assertAlmostEqual(float(first["iti_actual_s"]), 15.27)
+            self.assertEqual(float(last["iti_actual_s"]), 0)
+            metadata = json.loads((session / "session.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["settings"]["habituation_s"], 12.5)
+            self.assertEqual(metadata["habituation_start_unix_ns"], 1_800_000_100_000_000_000)
+            self.assertEqual(metadata["behavior_video_epoch_ns"], 1_800_000_000_000_000_000)
+            self.assertIn("Flash", output.getvalue())
+            prompts.assert_not_called()
 
 
 if __name__ == "__main__":

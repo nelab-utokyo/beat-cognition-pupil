@@ -1,0 +1,13 @@
+﻿filename,meter,accent_loop,accent_beat,accent_time_s,duration_s,post_accent_s,priming_s,noise_ms,silence_ms,sample_rate,channels,pcm_bits
+duple_loop2_beat4_100ms_120bpm_192k.wav,duple,2,4,16.5,24,7.5,12,100,400,192000,1,16
+duple_loop2_beat5_100ms_120bpm_192k.wav,duple,2,5,17.0,24,7.0,12,100,400,192000,1,16
+duple_loop3_beat4_100ms_120bpm_192k.wav,duple,3,4,19.5,27,7.5,12,100,400,192000,1,16
+duple_loop3_beat5_100ms_120bpm_192k.wav,duple,3,5,20.0,27,7.0,12,100,400,192000,1,16
+duple_loop4_beat4_100ms_120bpm_192k.wav,duple,4,4,22.5,30,7.5,12,100,400,192000,1,16
+duple_loop4_beat5_100ms_120bpm_192k.wav,duple,4,5,23.0,30,7.0,12,100,400,192000,1,16
+triple_loop2_beat4_100ms_120bpm_192k.wav,triple,2,4,16.5,24,7.5,12,100,400,192000,1,16
+triple_loop2_beat5_100ms_120bpm_192k.wav,triple,2,5,17.0,24,7.0,12,100,400,192000,1,16
+triple_loop3_beat4_100ms_120bpm_192k.wav,triple,3,4,19.5,27,7.5,12,100,400,192000,1,16
+triple_loop3_beat5_100ms_120bpm_192k.wav,triple,3,5,20.0,27,7.0,12,100,400,192000,1,16
+triple_loop4_beat4_100ms_120bpm_192k.wav,triple,4,4,22.5,30,7.5,12,100,400,192000,1,16
+triple_loop4_beat5_100ms_120bpm_192k.wav,triple,4,5,23.0,30,7.0,12,100,400,192000,1,16

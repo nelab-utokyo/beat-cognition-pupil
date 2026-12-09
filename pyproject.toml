@@ -3,7 +3,7 @@ name = "kobayashi"
 version = "0.1.0"
 description = "Rat meter stimulus and behavior acquisition"
 requires-python = ">=3.11,<3.12"
-dependencies = ["nidaqmx>=1.0", "numpy>=1.26"]
+dependencies = ["nidaqmx>=1.0", "numpy>=1.26", "PyYAML>=6", "scipy>=1.11"]
 
 [project.scripts]
 kobayashi = "kobayashi.cli:main"

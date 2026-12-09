@@ -1,0 +1,17 @@
+behavior:
+  camera: "Innomaker-U20CAM-1080PD&N-S1"
+  microphone: "Microphone (USB Audio)"
+  monitor_enabled: true
+
+daq:
+  device: Dev1
+  gain_v_per_full_scale: 1.0
+
+experiment:
+  random_seed: 20261202
+  repetitions_per_condition: 3
+  light_sync_window_s: 120.0
+  habituation_s: 300
+  iti_min_s: 15.0
+  iti_max_s: 20.0
+  max_shuffle_attempts: 30000
