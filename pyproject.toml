@@ -1,0 +1,16 @@
+[project]
+name = "kobayashi"
+version = "0.1.0"
+description = "Rat meter stimulus and behavior acquisition"
+requires-python = ">=3.11,<3.12"
+dependencies = ["nidaqmx>=1.0", "numpy>=1.26"]
+
+[project.scripts]
+kobayashi = "kobayashi.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["kobayashi"]

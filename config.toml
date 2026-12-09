@@ -1,0 +1,8 @@
+[behavior]
+camera = "Innomaker-U20CAM-1080PD&N-S1"
+microphone = "Microphone (USB Audio)"
+
+[sound]
+channel = "Dev1/ao0"
+stimulus_scale_v = 0.5
+sync_peak_v = 4.0

@@ -1,0 +1,9 @@
+/.venv/
+/.uv-cache/
+/.uv-python/
+/output/
+/tools/ffmpeg/*.exe
+/tools/ffmpeg/*.zip
+/tools/ffmpeg/LICENSE*
+/*.egg-info/
+__pycache__/
